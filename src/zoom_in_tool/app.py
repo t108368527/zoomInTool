@@ -147,8 +147,8 @@ class AppConfig:
     lens_min_size: int = 120
     lens_max_size: int = 300
     lens_near_max_size: int = 500
-    magnification_min: float = 1.1
-    magnification_max: float = 2.2
+    magnification_min: float = 1.0
+    magnification_max: float = 2.0
     lens_margin: int = 34
     overlay_fps: int = 30
     no_hand_reset_seconds: float = 0.75
@@ -786,6 +786,131 @@ class OverlayWidget(QWidget):
         return pixmap
 
 
+class FullscreenZoomController(QWidget):
+    def __init__(self, config: AppConfig) -> None:
+        super().__init__()
+        self._config = config
+        self._mode = OverlayMode.IDLE
+        self._target_zoom = 1.0
+        self._current_zoom = 1.0
+        self._available = False
+        self._mag = None
+        self._last_apply_error_at = 0.0
+        self._init_magnification_api()
+
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start(round(1000 / self._config.overlay_fps))
+
+    def shutdown(self) -> None:
+        self._timer.stop()
+        self._reset_zoom()
+        if self._available and self._mag is not None:
+            try:
+                self._mag.MagUninitialize()
+            except Exception:
+                logging.exception("Failed to uninitialize Magnification API")
+        self._available = False
+
+    @Slot(str, str, float, int, int, float, float)
+    def set_mode(
+        self,
+        mode_value: str,
+        _gesture: str,
+        _confidence: float,
+        _extended: int,
+        _lens_size: int,
+        magnification: float,
+        _hand_size: float,
+    ) -> None:
+        self._mode = OverlayMode(mode_value)
+        if self._mode == OverlayMode.MAGNIFYING:
+            self._target_zoom = _clamp_float(
+                magnification,
+                self._config.magnification_min,
+                self._config.magnification_max,
+            )
+        else:
+            self._target_zoom = 1.0
+
+    def _init_magnification_api(self) -> None:
+        if sys.platform != "win32":
+            logging.warning("Fullscreen zoom is only available on Windows")
+            return
+
+        try:
+            self._mag = ctypes.WinDLL("Magnification.dll", use_last_error=True)
+            self._mag.MagInitialize.argtypes = []
+            self._mag.MagInitialize.restype = ctypes.c_bool
+            self._mag.MagUninitialize.argtypes = []
+            self._mag.MagUninitialize.restype = ctypes.c_bool
+            self._mag.MagSetFullscreenTransform.argtypes = [
+                ctypes.c_float,
+                ctypes.c_int,
+                ctypes.c_int,
+            ]
+            self._mag.MagSetFullscreenTransform.restype = ctypes.c_bool
+        except Exception:
+            logging.exception("Failed to load Windows Magnification API")
+            return
+
+        ctypes.set_last_error(0)
+        if not self._mag.MagInitialize():
+            logging.warning(
+                "Failed to initialize Windows Magnification API; error=%s",
+                ctypes.get_last_error(),
+            )
+            return
+
+        self._available = True
+        logging.info("Windows Magnification API initialized for fullscreen zoom")
+
+    def _tick(self) -> None:
+        if not self._available or self._mag is None:
+            return
+
+        delta = self._target_zoom - self._current_zoom
+        if abs(delta) < 0.005:
+            self._current_zoom = self._target_zoom
+        else:
+            self._current_zoom += delta * self._config.magnification_smoothing
+
+        if self._current_zoom <= 1.005:
+            self._apply_zoom(1.0, 0, 0)
+            return
+
+        x_offset, y_offset = _fullscreen_zoom_offsets(self._current_zoom)
+        self._apply_zoom(self._current_zoom, x_offset, y_offset)
+
+    def _reset_zoom(self) -> None:
+        self._current_zoom = 1.0
+        self._target_zoom = 1.0
+        if self._available:
+            self._apply_zoom(1.0, 0, 0)
+
+    def _apply_zoom(self, zoom: float, x_offset: int, y_offset: int) -> None:
+        if self._mag is None:
+            return
+
+        if self._mag.MagSetFullscreenTransform(
+            ctypes.c_float(zoom),
+            int(x_offset),
+            int(y_offset),
+        ):
+            return
+
+        now = time.monotonic()
+        if now - self._last_apply_error_at > 5.0:
+            self._last_apply_error_at = now
+            logging.warning(
+                "Failed to apply fullscreen zoom %.2fx offset=(%s,%s); error=%s",
+                zoom,
+                x_offset,
+                y_offset,
+                ctypes.get_last_error(),
+            )
+
+
 class ControlPanel(QWidget):
     quit_requested = Signal()
     pause_requested = Signal()
@@ -808,7 +933,7 @@ class ControlPanel(QWidget):
             _format_camera_scan_summary(cameras, selected_camera, system_camera_names)
         )
         self._camera_scan_label.setWordWrap(True)
-        self._detail_label = QLabel("Fist: arm. Open palm after fist: show lens.")
+        self._detail_label = QLabel("Fist: arm. Open palm after fist: zoom the full screen.")
         self._detail_label.setWordWrap(True)
         self._preview_label = QLabel("Waiting for camera...")
         self._preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -861,7 +986,7 @@ class ControlPanel(QWidget):
         self._gesture_label.setText(
             f"Gesture: {gesture}  confidence: {confidence:.2f}  "
             f"extended fingers: {extended}  hand: {hand_size:.2f}  "
-            f"lens: {lens_size}px  zoom: {magnification:.1f}x"
+            f"screen zoom: {magnification:.2f}x"
         )
         self._pause_button.setText("Resume" if mode == OverlayMode.PAUSED.value else "Pause")
 
@@ -977,6 +1102,37 @@ def _smoothstep(value: float) -> float:
 
 def _point_distance_squared(a: QPoint, b: QPoint) -> int:
     return (a.x() - b.x()) ** 2 + (a.y() - b.y()) ** 2
+
+
+class _WinPoint(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+def _fullscreen_zoom_offsets(zoom: float) -> tuple[int, int]:
+    if sys.platform != "win32" or zoom <= 1.005:
+        return 0, 0
+
+    user32 = ctypes.windll.user32
+    sm_xvirtualscreen = 76
+    sm_yvirtualscreen = 77
+    sm_cxvirtualscreen = 78
+    sm_cyvirtualscreen = 79
+
+    left = int(user32.GetSystemMetrics(sm_xvirtualscreen))
+    top = int(user32.GetSystemMetrics(sm_yvirtualscreen))
+    width = max(1, int(user32.GetSystemMetrics(sm_cxvirtualscreen)))
+    height = max(1, int(user32.GetSystemMetrics(sm_cyvirtualscreen)))
+
+    point = _WinPoint()
+    if not user32.GetCursorPos(ctypes.byref(point)):
+        point.x = left + width // 2
+        point.y = top + height // 2
+
+    source_width = max(1, round(width / zoom))
+    source_height = max(1, round(height / zoom))
+    x_offset = _clamp(round(point.x - source_width / 2), left, left + width - source_width)
+    y_offset = _clamp(round(point.y - source_height / 2), top, top + height - source_height)
+    return x_offset, y_offset
 
 
 def _build_screen_maps(screens: list[object], monitors: list[dict[str, int]]) -> list[ScreenMap]:
@@ -1444,11 +1600,12 @@ def _format_camera_scan_summary(
 
 def main(argv: list[str] | None = None) -> int:
     setup_logging()
-    parser = argparse.ArgumentParser(description="Gesture-controlled cursor magnifier.")
+    parser = argparse.ArgumentParser(description="Gesture-controlled fullscreen zoom.")
     parser.add_argument("--camera-index", type=int, default=None)
     parser.add_argument("--camera-scan-limit", type=int, default=8)
     parser.add_argument("--self-test-ms", type=int, default=0)
     parser.add_argument("--debug-force-magnifier-ms", type=int, default=0)
+    parser.add_argument("--debug-force-zoom-ms", type=int, default=0)
     parser.add_argument("--lens-min-size", type=int, default=AppConfig.lens_min_size)
     parser.add_argument("--lens-max-size", type=int, default=AppConfig.lens_max_size)
     parser.add_argument("--lens-near-max-size", type=int, default=AppConfig.lens_near_max_size)
@@ -1504,7 +1661,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     logging.info(
         (
-            "Lens config min=%s max=%s near_max=%s magnification=%.2f..%.2f "
+            "Zoom config lens_min=%s lens_max=%s lens_near_max=%s fullscreen_zoom=%.2f..%.2f "
             "close_threshold=%.3f full_threshold=%.3f near_threshold=%.3f "
             "smoothing(lens=%.2f, zoom=%.2f, hand=%.2f) hand_step=%.3f"
         ),
@@ -1531,13 +1688,13 @@ def main(argv: list[str] | None = None) -> int:
     app = QApplication([sys.argv[0]])
     app.setQuitOnLastWindowClosed(False)
 
-    overlay = OverlayWidget(config)
+    fullscreen_zoom = FullscreenZoomController(config)
     controller = GestureController(config)
     panel = ControlPanel(selected_camera, cameras, system_camera_names)
     tray = TrayController(app, panel)
     worker = CameraWorker(config)
 
-    controller.mode_changed.connect(overlay.set_mode)
+    controller.mode_changed.connect(fullscreen_zoom.set_mode)
     controller.mode_changed.connect(panel.update_status)
     controller.mode_changed.connect(tray.update_status)
     worker.gesture_changed.connect(controller.on_gesture)
@@ -1549,16 +1706,16 @@ def main(argv: list[str] | None = None) -> int:
     def shutdown() -> None:
         worker.stop()
         worker.wait(5000)
-        overlay.close()
+        fullscreen_zoom.shutdown()
 
     app.aboutToQuit.connect(shutdown)
-    overlay.show()
     panel.show()
     worker.start()
-    if args.debug_force_magnifier_ms > 0:
+    debug_force_zoom_ms = max(args.debug_force_magnifier_ms, args.debug_force_zoom_ms)
+    if debug_force_zoom_ms > 0:
         QTimer.singleShot(
-            args.debug_force_magnifier_ms,
-            lambda: overlay.set_mode(
+            debug_force_zoom_ms,
+            lambda: fullscreen_zoom.set_mode(
                 OverlayMode.MAGNIFYING.value,
                 Gesture.OPEN.value,
                 1.0,
