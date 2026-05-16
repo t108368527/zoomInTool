@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zoom-in-tool"
+version = "0.1.0"
+description = "Gesture-controlled cursor magnifier for Windows."
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "mediapipe==0.10.35",
+    "opencv-python==4.13.0.92",
+    "PySide6==6.11.1",
+    "mss==10.2.0",
+    "numpy==2.4.5",
+    "pygrabber==0.2",
+]
+
+[project.scripts]
+zoom-in-tool = "zoom_in_tool.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

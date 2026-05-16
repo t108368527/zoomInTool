@@ -1,0 +1,13 @@
+name: zoomIn
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pip
+  - pip:
+      - mediapipe==0.10.35
+      - opencv-python==4.13.0.92
+      - PySide6==6.11.1
+      - mss==10.2.0
+      - numpy==2.4.5
+      - pygrabber==0.2
